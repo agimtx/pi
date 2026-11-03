@@ -3,6 +3,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { ToolRenderContext } from "../src/core/extensions/types.ts";
 import { createAqToolDefinition } from "../src/core/tools/aq.ts";
+import { keyHint, keyText } from "../src/modes/interactive/components/keybinding-hints.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
 function renderCall(code: string): string {
@@ -21,6 +22,8 @@ function renderCall(code: string): string {
 		isError: false,
 		durationMs: undefined,
 		outputPad: 1,
+		keyText,
+		keyHint,
 	} satisfies ToolRenderContext;
 	const component = createAqToolDefinition().renderCall?.({ code }, theme, context) as Component;
 	return stripVTControlCharacters(component.render(120).join("\n")).trim();
