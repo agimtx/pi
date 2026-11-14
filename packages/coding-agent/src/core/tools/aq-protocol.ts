@@ -1,5 +1,5 @@
 /**
- * Wire shapes shared by pi's `aq` tool and the AgiQuery app's host handler.
+ * Wire shapes shared by pi's `aq` tool and the Agile Query app's host handler.
  *
  * The payload rides on `ctx.ui.input(title, placeholder)`: `title` is a sentinel the
  * webview dispatches on, `placeholder` carries this JSON one way, and pi resolves

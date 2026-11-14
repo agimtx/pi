@@ -6,7 +6,7 @@
  * dialog's free-form string — the option list for `select`, the placeholder for `input`. The host
  * answers with the chosen text, which pi resolves the call with.
  *
- * The AgiQuery app owns the other end of these shapes and cannot import them from here, so the two
+ * The Agile Query app owns the other end of these shapes and cannot import them from here, so the two
  * copies drift unless they are changed together.
  */
 

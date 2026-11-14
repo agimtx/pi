@@ -211,7 +211,7 @@ export function createTool(toolName: ToolName, cwd: string, options?: ToolsOptio
 	}
 }
 
-/** The tools a coding agent starts with, including the ones that reach the AgiQuery app. */
+/** The tools a coding agent starts with, including the ones that reach the Agile Query app. */
 export function createCodingToolDefinitions(cwd: string, options?: ToolsOptions): ToolDef[] {
 	return [
 		createReadToolDefinition(cwd, options?.read),
@@ -247,7 +247,7 @@ export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): R
 	};
 }
 
-/** The tools a coding agent starts with, including the ones that reach the AgiQuery app. */
+/** The tools a coding agent starts with, including the ones that reach the Agile Query app. */
 export function createCodingTools(cwd: string, options?: ToolsOptions): Tool[] {
 	return [
 		createReadTool(cwd, options?.read),

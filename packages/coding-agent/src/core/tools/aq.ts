@@ -1,6 +1,6 @@
 /**
  * The `aq` built-in tool, invoked as `aq -e '<code>'`: the model writes a script, the
- * AgiQuery app runs it.
+ * Agile Query app runs it.
  *
  * The name the model calls is `aq`; `-e` is how the call is written and how it reads back
  * in a transcript. There is one mode, so the flag is presentation rather than a parser —
@@ -51,7 +51,7 @@ const aqSchema = Type.Object({
  *
  * Empty on purpose for now. pi cannot see which objects the installed host exposes, and a
  * line naming an object the host does not provide sends the model writing calls that fail.
- * This is the one place the host's object descriptions belong: the AgiQuery side owns that
+ * This is the one place the host's object descriptions belong: the Agile Query side owns that
  * catalog and every line here lands in the system prompt, so nothing about it can be
  * inferred from this file.
  */
