@@ -82,7 +82,9 @@ describe("buildSystemPrompt", () => {
 
 		test("falls back to the built-in opening line for an empty preamble", () => {
 			expect(
-				buildSystemPrompt({ preamble: "  ", cwd: "/tmp" }).startsWith("You are a coding assistant running inside pi"),
+				buildSystemPrompt({ preamble: "  ", cwd: "/tmp" }).startsWith(
+					"You are a coding assistant running inside pi",
+				),
 			).toBe(true);
 		});
 
