@@ -32,6 +32,7 @@ export const defaultModelPerProvider: Partial<Record<KnownProvider, string>> = {
 	openrouter: "moonshotai/kimi-k2.7-code",
 	"vercel-ai-gateway": "zai/glm-5.3",
 	xai: "grok-4.7",
+	"baidu-qianfan": "deepseek-v4-pro",
 	groq: "openai/gpt-oss-120b",
 	cerebras: "gpt-oss-120b",
 	zai: "glm-5.3",
