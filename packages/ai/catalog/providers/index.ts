@@ -5,6 +5,7 @@ import amazonBedrock from "./amazon-bedrock.ts";
 import antLing from "./ant-ling.ts";
 import anthropic from "./anthropic.ts";
 import azure from "./azure.ts";
+import baiduQianfan from "./baidu-qianfan.ts";
 import baseten from "./baseten.ts";
 import cerebras from "./cerebras.ts";
 import cloudflareAiGateway from "./cloudflare-ai-gateway.ts";
@@ -50,6 +51,7 @@ export const PROVIDERS: readonly ProviderDefinition[] = [
 	antLing,
 	anthropic,
 	azure,
+	baiduQianfan,
 	baseten,
 	cerebras,
 	cloudflareAiGateway,

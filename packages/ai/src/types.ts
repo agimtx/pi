@@ -127,6 +127,7 @@ export type KnownProvider =
 	| "fireworks"
 	| "together"
 	| "baseten"
+	| "baidu-qianfan"
 	| "opencode"
 	| "opencode-go"
 	| "kimi-coding"
