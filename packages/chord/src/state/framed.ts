@@ -1,6 +1,6 @@
-// Framed sources: a JSON source whose owner sets its value whole (a live query's rows, a list's pages joined), one
-// frame per batch as the diff from the value its watches had, however often the batch set it (a list sets once per
-// page a commit touched); it may fail and recover, as a derive does (design §11).
+// Framed sources: a JSON source whose owner sets its value whole (a live query's rows), or with the ops that make it of
+// the value before (a list changed by splices), one frame per batch as the diff from the value its watches had or the
+// ops its changes said, however often the batch changed it; it may fail and recover, as a derive does (design §11).
 
 import type { Context } from "../context/index.ts";
 import { ChordError } from "../data/index.ts";
@@ -41,6 +41,11 @@ export abstract class FramedSource extends Source {
 	 * in the batch.
 	 */
 	#framed: JsonValue | typeof NO_VALUE | undefined;
+	/**
+	 * The ops from `#framed` to the value now, while every change of the batch said its ops (`update`); `undefined`:
+	 * the frame diffs the two values.
+	 */
+	#ops: Op[] | undefined;
 	/** Set from a failure until the next value: a failure episode is reported once. */
 	#failing = false;
 
@@ -90,6 +95,25 @@ export abstract class FramedSource extends Source {
 		if (this.#state.kind === "detached") return;
 		this.#failing = false;
 		this.#change({ kind: "value", value });
+		this.#ops = undefined;
+	}
+
+	/**
+	 * Takes `value`, which `ops` make of its value now, inside a batch: the frame sends the ops of the batch's changes
+	 * instead of diffing (no walk of the value). After a failure, or a `set` in the batch, the frame is made as for
+	 * `set`.
+	 */
+	protected update(value: JsonValue, ops: readonly Op[]): void {
+		const state = this.#state;
+		if (state.kind === "detached") return;
+		this.#failing = false;
+		const changedInBatch = this.#framed !== undefined;
+		const allSaidOps = state.kind === "value" && (!changedInBatch || this.#ops !== undefined);
+		this.#change({ kind: "value", value });
+		if (this.#framed === undefined || !allSaidOps) this.#ops = undefined;
+		// Its own list from the batch's first change on: the later ones push onto it.
+		else if (changedInBatch) for (const op of ops) this.#ops!.push(op);
+		else this.#ops = [...ops];
 	}
 
 	/** Fails with `error`, inside a batch, keeping its last good value for a watch opened meanwhile. */
@@ -100,20 +124,23 @@ export abstract class FramedSource extends Source {
 		this.#failing = true;
 		const last = state.kind === "value" ? state.value : state.kind === "failed" ? state.last : undefined;
 		this.#change({ kind: "failed", error, last });
+		this.#ops = undefined;
 	}
 
 	/**
-	 * Delivers the batch's one frame, of the state the batch left: the diff from the value its watches had before
-	 * the batch, or one failure call when they had a value.
+	 * Delivers the batch's one frame, of the state the batch left: the ops its changes said, else the diff from the
+	 * value its watches had before the batch, or one failure call when they had a value.
 	 */
 	deliver(context: Context): void {
 		const before = this.#framed;
+		const said = this.#ops;
 		this.#framed = undefined;
+		this.#ops = undefined;
 		const state = this.#state;
 		if (state.kind === "value") {
 			// Listed by a change, so `before` was kept (a detach in the batch leaves no value).
 			const after = state.value;
-			const ops: readonly Op[] = before === NO_VALUE ? [["r", after]] : diffRevisions(before!, after);
+			const ops: readonly Op[] = before === NO_VALUE ? [["r", after]] : (said ?? this.#diff(before!, after));
 			if (ops.length > 0) this.publish(after, ops, false, context);
 			return;
 		}
@@ -121,10 +148,27 @@ export abstract class FramedSource extends Source {
 		if (state.kind === "failed" && before !== NO_VALUE) this.failWatches(state.error, context);
 	}
 
+	/**
+	 * The ops from `before` to `after`: the ones a frame of this commit made already for these two values when there
+	 * are some (the sources a shared read feeds, `store/shared-read.ts`, all go from the same value to the same next
+	 * one in one batch, which is diffed once).
+	 */
+	#diff(before: JsonValue, after: JsonValue): readonly Op[] {
+		// A primitive (a count) diffs at once.
+		if (typeof before !== "object" || before === null) return diffRevisions(before, after);
+		const diffs = this.batch.diffs;
+		const made = diffs.get(before);
+		if (made?.after === after) return made.ops;
+		const ops = diffRevisions(before, after);
+		diffs.set(before, { after, ops });
+		return ops;
+	}
+
 	/** Its owner ended: reads throw `error`, its watches end `ended`. */
 	protected end(error: Error): void {
 		this.#state = { kind: "detached", error };
 		this.#framed = undefined;
+		this.#ops = undefined;
 		this.endWatches();
 	}
 
@@ -141,6 +185,6 @@ export abstract class FramedSource extends Source {
 			this.batch.changed(this);
 		}
 		this.#state = next;
-		for (const dependent of this.dependents) dependent.invalidate();
+		this.dependents.invalidate();
 	}
 }
