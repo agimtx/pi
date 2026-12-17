@@ -5,12 +5,14 @@
 // rows on.
 
 import { type Context, withAbortSignal } from "../context/index.ts";
+import { keptError } from "../data/internal.ts";
 import { OpenQuery, type OpenRead, type ReadSite } from "../store/open-query.ts";
 import type { ReadRun } from "../store/read.ts";
-import type { Position, StoredRead } from "../store/read-plan.ts";
-import { outcomeOf, type WindowChange, type WindowFrom } from "../store/window.ts";
-import { NO_ROWS } from "../store/window-rows.ts";
-import type { ReadKey } from "./list-requests.ts";
+import { identity, type Position, type StoredRead } from "../store/read-plan.ts";
+import { outcomeOf, type WindowChange, type WindowFrom, type WindowPages } from "../store/window.ts";
+import { NO_ROWS, type WindowSplice } from "../store/window-rows.ts";
+import type { SpliceKeys } from "./list-ops.ts";
+import type { QueryRead } from "./list-requests.ts";
 import type { NamedTarget } from "./named-query.ts";
 
 /** Who a window tells: its list. */
@@ -28,9 +30,11 @@ export type WindowOwner = {
 export class ListWindow {
 	readonly target: NamedTarget;
 	/** What it reads: the named query (by its list's reader's path), table, order and arguments. */
-	readonly read: ReadKey;
+	readonly read: QueryRead;
+	/** How its splices tell their rows apart: by its table's key. */
+	readonly keys: SpliceKeys<WindowSplice>;
 	readonly #query: OpenQuery;
-	readonly #first: number;
+	readonly #pages: WindowPages;
 	readonly #owner: WindowOwner;
 	/**
 	 * Aborts its loads when it closes: a load of a window another one replaced (other arguments) that fails late is
@@ -47,17 +51,18 @@ export class ListWindow {
 	constructor(
 		site: ReadSite,
 		target: NamedTarget,
-		read: ReadKey,
-		first: number,
+		read: QueryRead,
+		pages: WindowPages,
 		owner: WindowOwner,
 		context: Context,
 	) {
 		this.target = target;
 		this.read = read;
+		this.keys = new StoredKeys(target.spec.query.table.key);
 		// Closed by its list, or under it when its provider retires: either way its loads end.
 		const queryOwner = { rebound: () => owner.rebound(), closed: () => this.#cancel.abort() };
 		this.#query = new OpenQuery(site, target.spec, "rows", queryOwner, context);
-		this.#first = first;
+		this.#pages = pages;
 		this.#owner = owner;
 		this.#loads = withAbortSignal(this.#cancel.signal, context);
 	}
@@ -105,7 +110,7 @@ export class ListWindow {
 	/** Opens the window `from` a first page or a kept end, and resolves once its load settled. */
 	async open(from: WindowFrom): Promise<void> {
 		const sink = { adopt: (run: ReadRun): void => this.#adopt(run) };
-		this.#read = this.#query.read({ kind: "window", first: this.#first, from }, sink);
+		this.#read = this.#query.read({ kind: "window", pages: this.#pages, from }, sink);
 		await this.#read.load(this.#loads);
 	}
 
@@ -138,10 +143,36 @@ export class ListWindow {
 			this.#rows = outcome.rows;
 			this.#end = outcome.state.end;
 			this.#failure = undefined;
-		} else this.#failure = { error: outcome.error };
+		} else {
+			// Kept until a run reads again: an inert copy.
+			this.#failure = { error: keptError(outcome.error) };
+		}
 		// A request asked while this run read (a `more` asked of a window still opening): loaded after it. Queued before
 		// the list takes the run, so a failure of its rows suspends that load too (`suspendLoads`).
 		if (outcome.kind === "window") this.#read?.loadAsked(this.#loads);
 		this.#owner.adopted(outcome.kind === "window" ? outcome.change : undefined);
+	}
+}
+
+/** How a window's splices tell their rows apart: by the stored rows' keys, a run's identities when it made them. */
+class StoredKeys implements SpliceKeys<WindowSplice> {
+	readonly #key: readonly string[];
+
+	constructor(key: readonly string[]) {
+		this.#key = key;
+	}
+
+	removed(splice: WindowSplice, at: number): unknown {
+		return identity(this.#key, splice.removed[at]!);
+	}
+
+	inserted(splice: WindowSplice, at: number): unknown {
+		const { ids } = splice;
+		return ids === undefined ? identity(this.#key, splice.inserted[at]!) : ids[at];
+	}
+
+	/** A stored key's identity: the column itself for a key of one column, as the window's maps have it. */
+	sameKey(splice: WindowSplice): boolean {
+		return this.removed(splice, 0) === this.inserted(splice, 0);
 	}
 }

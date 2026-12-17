@@ -3,12 +3,25 @@
 // deletes, bulk writes, group commits) the list's value is a gapless, duplicate-free prefix of the true order, and the
 // whole order when `moreAfter` is false. `more` adds only inserts; a row moving to the top is one move; a list that
 // shows everything takes every row; a bulk write is in its commit's frame; other arguments switch in one frame to a
-// first page; a reload keeps the end; a failed run and a `more` beside a commit lose no loaded row. The model and the
-// earlier bugs: `list-model.test.ts`.
+// first page; a reload keeps the end; a failed run and a `more` beside a commit lose no loaded row. A whole list
+// (ERNDL-1411, no options) reads every row with no limit and follows commits as any window. The model and the earlier
+// bugs: `list-model.test.ts`.
 
 import { describe, expect, it } from "vitest";
-import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
-import { arr, bool, hostKind, int, local, method, obj, opt, queries, remote, str } from "../../src/contracts/index.ts";
+import { BACKGROUND_CONTEXT as context, withCancel } from "../../src/context/index.ts";
+import {
+	arr,
+	hostKind,
+	int,
+	listOf,
+	local,
+	method,
+	obj,
+	opt,
+	queries,
+	remote,
+	str,
+} from "../../src/contracts/index.ts";
 import { applyImmutable } from "../../src/delta/index.ts";
 import {
 	createHost,
@@ -21,7 +34,6 @@ import {
 import type { AnyHost } from "../../src/host/internal.ts";
 import { List } from "../../src/host/list.ts";
 import { ListWindow } from "../../src/host/list-window.ts";
-import { ownQueries } from "../../src/host/named-query.ts";
 import { resolveWatchable } from "../../src/host/reference.ts";
 import type { JsonValue } from "../../src/json.ts";
 import { memoryLinkPair } from "../../src/link/index.ts";
@@ -32,6 +44,7 @@ import { eq, exists } from "../../src/store/expression.ts";
 import { host } from "../../src/store/host-column.ts";
 import { query } from "../../src/store/query.ts";
 import { Read } from "../../src/store/read.ts";
+import { ReadPlan } from "../../src/store/read-plan.ts";
 import { ReadRefresh } from "../../src/store/reads.ts";
 import type { KeyedChange } from "../../src/store/skip.ts";
 import type { StagedWrite } from "../../src/store/step.ts";
@@ -43,12 +56,15 @@ import {
 	delivered,
 	expectCollected,
 	flushed,
+	following,
 	holdNextCommit,
 	instancesOf,
 	memoryStore,
 	Session,
+	type TestPrincipal,
 	transported,
 } from "../support.ts";
+import { Board as FollowedBoard, Store as FollowedStore, followedWorld, serveFollowed } from "./fixtures/followed.ts";
 
 const Rows = defineTable("rows", {
 	version: 1,
@@ -83,7 +99,7 @@ const Screen = local("app.screen", {
 	version: 1,
 	params: { view: str() },
 	members: {
-		list: obj({ rows: arr(Item), moreAfter: bool() }),
+		list: listOf(Item),
 		more: method(),
 		show: method(str()),
 	},
@@ -96,7 +112,7 @@ const Board = remote("app.board", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
-	state: { list: obj({ rows: arr(Item), moreAfter: bool() }) },
+	state: { list: listOf(Item) },
 	methods: { more: method() },
 });
 
@@ -167,7 +183,7 @@ function serveStore(h: FacetHost, direction: "asc" | "desc" = "desc", probe: Sto
 					.where((r) => eq(r.group, "b"))
 					.orderBy((r) => r.touched, direction),
 		});
-		probe.queries?.push(new WeakRef(ownQueries(rows)!.get("ofGroup")!));
+		probe.queries?.push(new WeakRef(rows.ofGroup));
 		return {
 			rows,
 			other: probe.aliased === true ? rows : other,
@@ -204,7 +220,10 @@ function serveStore(h: FacetHost, direction: "asc" | "desc" = "desc", probe: Sto
 /** The named query a screen lists. */
 type Listed = "ofGroup" | "ofOther" | "other.ofGroup" | "rows/of.Group" | "rows.of/Group";
 
-function serveScreen(h: FacetHost, first: number, probe: Probe, listed: Listed): void {
+/** A screen's pages: `first` rows each, or the whole list (`self.list` without options). */
+type Pages = number | "whole";
+
+function serveScreen(h: FacetHost, first: Pages, probe: Probe, listed: Listed): void {
 	h.serve(Screen, (_params, self) => {
 		probe.factories++;
 		const shown = self.writable("a");
@@ -219,7 +238,11 @@ function serveScreen(h: FacetHost, first: number, probe: Probe, listed: Listed):
 					: listed === "rows.of/Group"
 						? store["rows.of"].Group
 						: store.rows[listed];
-		const list = self.list("rows", [[named, args]], { first });
+		// A whole list has no `more`: the screen's answers `null`.
+		const list =
+			first === "whole"
+				? { ...self.list("rows", [[named, args]]), more: async () => null }
+				: self.list("rows", [[named, args]], { first });
 		return {
 			list: list.value,
 			more: (ctx) => list.more(ctx),
@@ -236,16 +259,16 @@ const storePlugin = (direction?: "asc" | "desc", probe?: StoreProbe): Plugin => 
 	name: "@test/store",
 	facet: defineFacet((h) => serveStore(h, direction, probe)),
 });
-const screenPlugin = (first: number, probe: Probe = { factories: 0 }, listed: Listed = "ofGroup"): Plugin => ({
+const screenPlugin = (first: Pages, probe: Probe = { factories: 0 }, listed: Listed = "ofGroup"): Plugin => ({
 	name: "@test/screen",
 	facet: defineFacet((h) => serveScreen(h, first, probe, listed)),
 });
 
 /**
- * A host with the store and a screen of pages of `first` rows listing `listed`; `seed` rows of group "a" touched at
- * their id.
+ * A host with the store and a screen of pages of `first` rows (or whole) listing `listed`; `seed` rows of group "a"
+ * touched at their id.
  */
-async function hosted(first: number, seed: number, probe?: Probe, storeProbe?: StoreProbe, listed?: Listed) {
+async function hosted(first: Pages, seed: number, probe?: Probe, storeProbe?: StoreProbe, listed?: Listed) {
 	const store: ChordStore = await memoryStore();
 	const host: Host = createHost({ store, onError: () => {} });
 	const plugins = { store: storePlugin(undefined, storeProbe), screen: screenPlugin(first, probe, listed) };
@@ -253,7 +276,7 @@ async function hosted(first: number, seed: number, probe?: Probe, storeProbe?: S
 	const rows = await host.get(Store, {}, context);
 	const all = Array.from({ length: seed }, (_, index) => ({ put: { id: index + 1, group: "a", touched: index + 1 } }));
 	if (all.length > 0) await rows.write(all, context);
-	const screen = await host.get(Screen, { view: "v" }, context);
+	const screen = await following(await host.get(Screen, { view: "v" }, context), "list");
 	const close = async (): Promise<void> => {
 		await host.close(context);
 		await store.close(context);
@@ -433,7 +456,7 @@ describe("pages", () => {
 		const [up, down] = memoryLinkPair();
 		server.accept(up, { principal: { kind: "owner" } }, context);
 		client.connect(down, { principal: { kind: "server" } }, context);
-		const held = await client.get(Board, {}, context);
+		const held = await following(await client.get(Board, {}, context), "list");
 		await held.more(context);
 		await transported();
 		expect(ids(held.list.value)).toEqual([4, 3, 2, 1]);
@@ -511,6 +534,140 @@ describe("pages", () => {
 			await rows.touch({ id: 1 + ((touch * 7) % 40), at: 1000 + touch }, context);
 		expect(ids(screen.list.value)).toHaveLength(40);
 		expect(store.reads.on("app.rows:rows")?.size).toBe(1);
+		await close();
+	});
+});
+
+describe("a whole list over a named query (ERNDL-1411)", () => {
+	/** The limits of the selects and the number of keyed statements `read`'s plan makes from now on. */
+	function counted(store: ChordStore): { readonly limits: number[]; paired: number } {
+		const [read] = [...store.reads.on("app.rows:rows")!];
+		const plan = read!.plan;
+		const counts = { limits: [] as number[], paired: 0 };
+		const select = plan.select.bind(plan);
+		plan.select = (range) => {
+			counts.limits.push(range.limit);
+			return select(range);
+		};
+		const paired = plan.paired.bind(plan);
+		plan.paired = (...args) => {
+			counts.paired++;
+			return paired(...args);
+		};
+		return counts;
+	}
+
+	it("reads every row in its first run, with no limit: no end, moreAfter false", async () => {
+		const limits: number[] = [];
+		const select = ReadPlan.prototype.select;
+		ReadPlan.prototype.select = function (range) {
+			limits.push(range.limit);
+			return select.call(this, range);
+		};
+		try {
+			const { screen, close } = await hosted("whole", 60);
+			const all = Array.from({ length: 60 }, (_, at) => 60 - at);
+			expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([all, false]);
+			expect(limits).toEqual([-1]);
+			await close();
+		} finally {
+			ReadPlan.prototype.select = select;
+		}
+	});
+
+	it("follows a keyed write by its rows: one keyed statement, no run", async () => {
+		const { rows, screen, store, close } = await hosted("whole", 60);
+		const counts = counted(store);
+		await rows.touch({ id: 5, at: 500 }, context);
+		await rows.write([{ put: { id: 61, group: "a", touched: 30 } }], context);
+		expect(counts).toEqual({ limits: [], paired: 2 });
+		const all = Array.from({ length: 60 }, (_, at) => 60 - at).filter((id) => id !== 5);
+		all.splice(all.indexOf(30), 0, 61);
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([[5, ...all], false]);
+		await close();
+	});
+
+	it("runs whole, with no limit, for a write that names no row and for many written rows", async () => {
+		const { rows, screen, store, close } = await hosted("whole", 10);
+		await rows.write([{ put: { id: 50, group: "b", touched: 50 } }], context);
+		const counts = counted(store);
+		const bulk = Array.from({ length: 20 }, (_, at) => ({ put: { id: 100 + at, group: "a", touched: 1000 + at } }));
+		await rows.write(bulk, context);
+		const expected = [...bulk.map(({ put }) => put.id).reverse(), 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([expected, false]);
+		await rows.clear("a", context);
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([[], false]);
+		// The twenty: eight followed by key, the ninth past `max(8, rows / 8)` runs it; the bulk delete runs it
+		// at once.
+		expect(counts).toEqual({ limits: [-1, -1], paired: 8 });
+		await close();
+	});
+
+	// Round 1 (Astra): an eighth of the rows is followed by key in one step; one written row more runs it whole.
+	it("follows up to an eighth of its rows by key in one step, and runs whole past that", async () => {
+		const { rows, screen, store, close } = await hosted("whole", 128);
+		const counts = counted(store);
+		const written = (count: number, touched: number) =>
+			Array.from({ length: count }, (_, at) => ({ put: { id: at + 1, group: "a", touched: touched + at } }));
+		await rows.write(written(16, 200), context);
+		expect(counts).toEqual({ limits: [], paired: 16 });
+		await rows.write(written(17, 400), context);
+		expect(counts).toEqual({ limits: [-1], paired: 32 });
+		const touchedLast = Array.from({ length: 17 }, (_, at) => 17 - at);
+		const rest = Array.from({ length: 111 }, (_, at) => 128 - at);
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([[...touchedLast, ...rest], false]);
+		await close();
+	});
+
+	// Round 1 (Opus S1, Astra): the whole list's object kept "no end", and a paged successor read every row through it.
+	it("keeps no end: its object's successor reading pages opens a first page", async () => {
+		const { screen, host, plugins, close } = await hosted("whole", 10);
+		expect(ids(screen.list.value)).toHaveLength(10);
+		await host.reload([plugins.store, screenPlugin(3)], context);
+		await flushed();
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([[10, 9, 8], true]);
+		await screen.more(context);
+		expect(ids(screen.list.value)).toEqual([10, 9, 8, 7, 6, 5]);
+		await close();
+	});
+
+	// Round 2 (Astra must): the end paged code kept was forgotten only once the whole list published a value; one whose
+	// first read failed left it to the next paged successor.
+	it("forgets an end paged code kept from its declaration, also when its first read fails", async () => {
+		// Row 1 sorts last: neither the two pages nor a first page reads it; the whole list's first run does, and
+		// fails.
+		const { screen, host, plugins, close } = await hosted(2, 10, undefined, { unmapped: 1 });
+		await screen.more(context);
+		expect(ids(screen.list.value)).toEqual([10, 9, 8, 7]);
+		expect((await host.reload([plugins.store, screenPlugin("whole")], context)).failed).toEqual([]);
+		await flushed();
+		expect(screen.state.value.kind).toBe("failed");
+		expect((await host.reload([plugins.store, screenPlugin(2)], context)).failed).toEqual([]);
+		await flushed();
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([[10, 9], true]);
+		await close();
+	});
+
+	it("forgets an end paged code kept before it: pages, whole, then pages again is a first page", async () => {
+		const { screen, host, plugins, close } = await hosted(3, 10);
+		await screen.more(context);
+		expect(ids(screen.list.value)).toEqual([10, 9, 8, 7, 6, 5]);
+		await host.reload([plugins.store, screenPlugin("whole")], context);
+		await flushed();
+		expect(ids(screen.list.value)).toHaveLength(10);
+		await host.reload([plugins.store, screenPlugin(3)], context);
+		await flushed();
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([[10, 9, 8], true]);
+		await close();
+	});
+
+	it("reads every row when its object's successor reads it whole after pages: the kept end is ignored", async () => {
+		const { screen, host, plugins, close } = await hosted(3, 10);
+		await screen.more(context);
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([[10, 9, 8, 7, 6, 5], true]);
+		await host.reload([plugins.store, screenPlugin("whole")], context);
+		await flushed();
+		expect([ids(screen.list.value), screen.list.value.moreAfter]).toEqual([[10, 9, 8, 7, 6, 5, 4, 3, 2, 1], false]);
 		await close();
 	});
 });
@@ -678,7 +835,7 @@ describe("reload", () => {
 });
 
 describe("declaration and memory", () => {
-	it("refuses a list without a name, a second list of a name, no page size, and several sources", async () => {
+	it("refuses a list without a name, a second list of a name, options without a page size, and several sources", async () => {
 		const store = await memoryStore();
 		const host = createHost({ store, onError: () => {} });
 		const thrown: string[] = [];
@@ -707,8 +864,8 @@ describe("declaration and memory", () => {
 		await host.get(Bad, {}, context);
 		expect(thrown).toEqual([
 			"app.bad: self.list: a list has a name",
-			"app.bad: self.list: { first: n } is required, a positive integer",
-			"app.bad: self.list: one source, [[namedQuery, args]]",
+			"app.bad: self.list: { first: n } is a positive integer; omit the options for a whole list",
+			"app.bad: self.list: a reference's ordered member, or one source, [[namedQuery, args]]",
 			'app.bad: list "a" is declared twice',
 		]);
 		await host.close(context);
@@ -1511,7 +1668,7 @@ describe("an exists query", () => {
 	const Shown = local("app.shown", {
 		version: 1,
 		params: { view: str() },
-		members: { list: obj({ rows: arr(Entry), moreAfter: bool() }), more: method() },
+		members: { list: listOf(Entry), more: method() },
 	});
 	const facet = defineFacet((h) => {
 		h.serve(Gated, (_, self) => {
@@ -1557,7 +1714,7 @@ describe("an exists query", () => {
 		const touched = new Map([1, 2, 3, 4, 5, 6].map((id) => [id, id]));
 		const gates = new Set([1, 2, 3, 4, 5]);
 		await gated.write({ put: [...touched].map(([id, at]) => ({ id, touched: at })), gate: [...gates] }, context);
-		const screen = await host.get(Shown, { view: "v" }, context);
+		const screen = await following(await host.get(Shown, { view: "v" }, context), "list");
 		const shown = (): [number[], boolean] => [
 			screen.list.value.rows.map((row) => row.id),
 			screen.list.value.moreAfter,
@@ -1598,7 +1755,7 @@ describe("the commit queue", () => {
 		const { store, host, screen, close } = await hosted(2, 6);
 		const parts = store.export(context);
 		expect((await parts.next()).value?.kind).toBe("manifest");
-		const other = await host.get(Screen, { view: "w" }, context, { readyTimeout: 1_000 });
+		const other = await following(await host.get(Screen, { view: "w" }, context, { readyTimeout: 1_000 }), "list");
 		expect([ids(other.list.value), other.list.value.moreAfter]).toEqual([[6, 5], true]);
 		let loaded = false;
 		const more = screen.more(context).then(() => {
@@ -2235,7 +2392,7 @@ describe("page requests in the commit queue", () => {
 	for (const n of [8, 16]) {
 		it(`finds whether a queued load covers its requests without walking two screens' ${n} queued loads`, async () => {
 			const { screen, store, host, close } = await hosted(1, 2 * n);
-			const other = await host.get(Screen, { view: "second" }, context);
+			const other = await following(await host.get(Screen, { view: "second" }, context), "list");
 			const parts = store.export(context);
 			const calls: Promise<unknown>[] = [];
 			const iterate = Set.prototype[Symbol.iterator];
@@ -2676,7 +2833,7 @@ describe("a page request asked after two queued commits", () => {
 	const Shown = local("gated.shown", {
 		version: 1,
 		params: { view: str() },
-		members: { list: obj({ rows: arr(Entry), moreAfter: bool() }), more: method() },
+		members: { list: listOf(Entry), more: method() },
 	});
 	const facet = defineFacet((h) => {
 		h.serve(Owner, (_, self) => {
@@ -2730,7 +2887,7 @@ describe("a page request asked after two queued commits", () => {
 			const all = [1, 2, 3, 4, 5, 6, 7, 8];
 			await owner.put(all, context);
 			await gates.gate(all, context);
-			const screen = await host.get(Shown, { view: "v" }, context);
+			const screen = await following(await host.get(Shown, { view: "v" }, context), "list");
 			expect(screen.list.value.rows.map((row) => row.id)).toEqual([8, 7]);
 			const parts = store.export(context);
 			try {
@@ -2775,7 +2932,7 @@ describe("a page request asked after two queued commits", () => {
 		const all = [1, 2, 3, 4, 5, 6, 7, 8];
 		await owner.put(all, context);
 		await gates.gate(all, context);
-		const screen = await host.get(Shown, { view: "v" }, context);
+		const screen = await following(await host.get(Shown, { view: "v" }, context), "list");
 		const parts = store.export(context);
 		const fetch = Read.prototype.fetch;
 		const opened = Promise.withResolvers<void>();
@@ -2850,7 +3007,7 @@ describe("a displayed window registered anew while another target waits", () => 
 	const View = local("survivor.view", {
 		version: 1,
 		params: { view: str() },
-		members: { list: obj({ rows: arr(Entry), moreAfter: bool() }), more: method(), show: method(str()) },
+		members: { list: listOf(Entry), more: method(), show: method(str()) },
 	});
 	const facet = defineFacet((h) => {
 		h.serve(Owner, (_, self) => {
@@ -2905,7 +3062,7 @@ describe("a displayed window registered anew while another target waits", () => 
 		await host.load([{ name: "@test/survivor", facet }], context);
 		const owner = await host.get(Owner, {}, context);
 		await owner.seed(8, context);
-		const view = await host.get(View, { view: "v" }, context);
+		const view = await following(await host.get(View, { view: "v" }, context), "list");
 		const shown = () => view.list.value.rows.map((row) => `${row.id}/${row.title}`);
 		expect(shown()).toEqual(["8/old", "7/old"]);
 		const [a, b] = [store.reads.get(SetA.name)!.table, store.reads.get(SetB.name)!.table];
@@ -2962,7 +3119,7 @@ describe("host data", () => {
 	const LabelView = local("app.label-view", {
 		version: 1,
 		params: { view: str() },
-		members: { list: obj({ rows: arr(str()), moreAfter: bool() }), show: method(str()) },
+		members: { list: listOf(str()), show: method(str()) },
 	});
 
 	/** A host whose sessions have labels, and a screen listing one session's (`show` switches it). */
@@ -3000,7 +3157,7 @@ describe("host data", () => {
 		await h.load([{ name: "@test/labels", facet }], context);
 		const labels = await h.get(LabelStore, {}, context);
 		await labels.add("s1", context);
-		const view = await h.get(LabelView, { view: "v" }, context);
+		const view = await following(await h.get(LabelView, { view: "v" }, context), "list");
 		const close = async () => {
 			await h.close(context);
 			await store.close(context);
@@ -3212,5 +3369,149 @@ describe("what a failed list keeps", () => {
 		expect(() => screen.list.value).toThrow("a row the mapping cannot read");
 		await expectCollected(old);
 		await close();
+	});
+});
+
+describe("a list nobody follows (ERNDL-1242; list design D3)", () => {
+	/** The world's store with `count` notes of board "b" (ids 1 to `count`, the last the newest), and the server's board. */
+	async function filled(count: number) {
+		const world = await followedWorld();
+		const store = await world.server.get(FollowedStore, {}, context);
+		for (let id = 1; id <= count; id++) await store.add({ board: "b", id, author: "ann" }, context);
+		const board = await world.server.get(FollowedBoard, { board: "b" }, context);
+		return { world, store, board };
+	}
+
+	/** The reads of the notes table in the store's index. */
+	const notesReads = (world: Awaited<ReturnType<typeof followedWorld>>) =>
+		world.store.reads.on("followed.store:notes")?.size ?? 0;
+
+	/** Lets the queued pause checks run. */
+	const settled = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+	it("has no window until followed, a first page then; nothing followed, its reads leave the index and it starts over", async () => {
+		const { world, board } = await filled(5);
+		expect(notesReads(world)).toBe(0);
+		const watch = await board.list.watch(context);
+		expect(board.list.value.rows.map(({ id }) => id)).toEqual([5, 4]);
+		await board.more(context);
+		expect(board.list.value.rows.map(({ id }) => id)).toEqual([5, 4, 3, 2]);
+		expect(notesReads(world)).toBeGreaterThan(0);
+		await watch.stop();
+		await settled();
+		expect(notesReads(world)).toBe(0);
+		expect(() => board.list.value).toThrow("a followed member has a value only while something follows it");
+		const again = await board.list.watch(context);
+		expect([again.value.rows.map(({ id }) => id), again.value.moreAfter]).toEqual([[5, 4], true]);
+		await world.close();
+	});
+
+	it("answers a `more` still waiting when it pauses with null, without waiting for its load; the next follow is a first page", async () => {
+		const { world, board } = await filled(6);
+		const watch = await board.list.watch(context);
+		// A store export holds the commit queue: the `more` waits for its load.
+		const exporting = world.store.export(context);
+		await exporting.next();
+		let answer: unknown = "waiting";
+		const more = board.more(context).then((value) => {
+			answer = value;
+		});
+		await flushed();
+		expect(answer).toBe("waiting");
+		await watch.stop();
+		await settled();
+		expect(answer).toBeNull();
+		await exporting.return?.(undefined);
+		await more;
+		const again = await board.list.watch(context);
+		expect(again.value.rows.map(({ id }) => id)).toEqual([6, 5]);
+		await world.close();
+	});
+
+	it("has a watch waiting for its first value wait through its first run's failure, directly and through a derive, until cancelled", async () => {
+		const world = await followedWorld();
+		const Bad = local("list.bad", {
+			version: 1,
+			params: {},
+			members: {
+				direct: listOf(obj({ id: int(), at: int(), author: str() })),
+				derived: listOf(obj({ id: int(), at: int(), author: str() })),
+			},
+		});
+		await world.server.reload(
+			[
+				{ name: "@test/followed", facet: defineFacet<TestPrincipal>((h) => serveFollowed(h, world.probe)) },
+				{
+					name: "@test/bad",
+					facet: defineFacet<TestPrincipal>((h) =>
+						h.serve(Bad, (_params, self) => {
+							const notes = self.get(FollowedStore, {}).notes.of;
+							// Arguments its schema refuses: each list's first run fails.
+							const direct = self.list("direct", [[notes, { board: 7 as never }]], { first: 2 });
+							const derived = self.list("derived", [[notes, { board: 8 as never }]], { first: 2 });
+							return { direct: direct.value, derived: self.derive([derived.value], ([value]) => value) };
+						}),
+					),
+				},
+			],
+			context,
+		);
+		await world.server.get(FollowedStore, {}, context);
+		const bad = await world.server.get(Bad, {}, context);
+		const cancelled = withCancel(context);
+		const outcomes: string[] = [];
+		const watching = [bad.direct, bad.derived].map((member) =>
+			member.watch(cancelled.context).then(
+				() => void outcomes.push("opened"),
+				(error: Error) => void outcomes.push(error.message),
+			),
+		);
+		await settled();
+		// Followed by the waiting watches, both lists ran and failed: the watches wait for a value (ERNDL-1797).
+		expect(outcomes).toEqual([]);
+		expect(() => bad.direct.value).toThrow(expect.objectContaining({ code: "invalid" }));
+		expect(() => bad.derived.value).toThrow(expect.objectContaining({ code: "invalid" }));
+		cancelled.cancel(new Error("cancelled"));
+		await Promise.all(watching);
+		expect(outcomes).toEqual(["cancelled", "cancelled"]);
+		await world.close();
+	});
+
+	it("answers `more` with null and loads nothing while nobody follows it", async () => {
+		const { world, board } = await filled(5);
+		const runs = world.runs();
+		expect(await board.more(context)).toBeNull();
+		await settled();
+		expect([world.runs() - runs, notesReads(world)]).toEqual([0, 0]);
+		await world.close();
+	});
+
+	it("keeps none of its rows once paused (GC)", async () => {
+		const { world, board } = await filled(3);
+		// The watch goes with its scope: a stopped watch's own value is the test's to keep or drop.
+		const row = await (async () => {
+			const watch = await board.list.watch(context);
+			const first = new WeakRef(board.list.value.rows[0]!);
+			await watch.stop();
+			return first;
+		})();
+		await settled();
+		await expectCollected(row);
+		await world.close();
+	});
+
+	it("of a restarted object comes back with the rows it had for a holder that follows it: one frame, no failure", async () => {
+		const { world, board } = await filled(5);
+		const watch = await board.list.watch(context);
+		await board.more(context);
+		const calls = changesOf(watch);
+		await world.server.reload(
+			[{ name: "@test/followed", facet: defineFacet<TestPrincipal>((h) => serveFollowed(h, world.probe)) }],
+			context,
+		);
+		await flushed();
+		expect(board.list.value.rows.map(({ id }) => id)).toEqual([5, 4, 3, 2]);
+		expect(calls.filter((call) => call.kind === "failed")).toEqual([]);
+		await world.close();
 	});
 });

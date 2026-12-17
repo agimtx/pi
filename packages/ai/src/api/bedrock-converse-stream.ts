@@ -53,7 +53,7 @@ import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { providerHeadersToRecord } from "../utils/headers.ts";
-import { type ClientIdentity, getClientVersion } from "../utils/identity.ts";
+import { type ClientIdentity, getClientName, getClientVersion } from "../utils/identity.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
@@ -272,6 +272,10 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 		let responseRequestId: string | undefined;
 
 		try {
+			// The AWS SDK sends through its own request handler and has no fetch hook.
+			if (options.fetch && options.fetch !== globalThis.fetch) {
+				throw new Error("Custom fetch is not supported by the Amazon Bedrock adapter");
+			}
 			const supportsStrictMode = model.compat?.supportsStrictMode ?? false;
 			const client = new BedrockRuntimeClient(config);
 			let observedRawResponse = false;
@@ -527,7 +531,10 @@ function isReservedHeader(key: string): boolean {
 function bedrockUserAgent(identity: ClientIdentity | undefined): string | [string, string?][] {
 	const mode = identity?.userAgent ?? "detailed";
 	if (typeof mode === "object") return mode.custom;
-	return mode === "short" ? [["pi"]] : [["pi", getClientVersion(identity)]];
+	const pairs: [string, string?][] = mode === "short" ? [["pi"]] : [["pi", getClientVersion(identity)]];
+	const client = getClientName(identity);
+	if (client !== "") pairs.push([client]);
+	return pairs;
 }
 
 /**

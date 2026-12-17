@@ -9,7 +9,7 @@
 // Run by hand from packages/chord (not in CI):
 //   node --conditions=source --experimental-strip-types --expose-gc test/bench/list-heap.ts [loaded] [lists]
 import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
-import { arr, bool, int, local, method, obj, queries, str } from "../../src/contracts/index.ts";
+import { int, listOf, local, method, obj, queries, str } from "../../src/contracts/index.ts";
 import { createHost, defineFacet } from "../../src/host/index.ts";
 import { openNodeSqliteDatabase } from "../../src/sqlite/node.ts";
 import { defineTable, eq, openStore, query, sqliteBackend } from "../../src/store/index.ts";
@@ -33,7 +33,7 @@ const Children = local("bench.children", {
 const Subagents = local("bench.subagents", {
 	version: 1,
 	params: { view: str() },
-	members: { list: obj({ rows: arr(Child), moreAfter: bool() }), more: method() },
+	members: { list: listOf(Child), more: method() },
 });
 const facet = defineFacet((h) => {
 	h.serve(Children, (_, self) => {
@@ -87,10 +87,11 @@ let frames = 0;
 const open = async (from: number, count: number) => {
 	for (let i = from; i < from + count; i++) {
 		const screen = await host.get(Subagents, { view: `v${i}` }, context);
-		while (screen.list.value.rows.length < loaded) await screen.more(context);
+		// Watched first: a list nobody follows has no value (ERNDL-1242), and reads only while followed.
 		(await screen.list.watch(context)).start(async () => {
 			frames++;
 		});
+		while (screen.list.value.rows.length < loaded) await screen.more(context);
 		kept.push(screen);
 	}
 };

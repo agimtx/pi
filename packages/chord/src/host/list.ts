@@ -1,37 +1,24 @@
 // Lists (slice 14 §4; decision "A list is its query's rows through one end", ERNDL-1177): `self.list(name, sources,
-// { first })`, a named query a screen loads more of. Its value is `{ rows, moreAfter }`: the query's rows from the
-// start of its order through the list's end, or all of them while it has none (`list-window.ts`). A loaded row
-// leaves only when it left the query, moved behind the end, or the arguments changed (a first page); "load more"
-// moves the end `first` rows on. The object keeps the end across its attempts.
+// { first })`, a named query a screen loads more of, or `self.list(name, sources)`, read whole (ERNDL-1411: no end, no
+// `more`). Its value is `{ rows, moreAfter }`: the query's rows from the start of its order through the list's end,
+// or all of them while it has none (`list-window.ts`). A loaded row leaves only when it left the query, moved behind
+// the end, or the arguments changed (a first page); "load more" moves the end `first` rows on. The object keeps a
+// paged list's end across its attempts. Its lifecycle is every list's (`list-lifecycle.ts`).
 
-import { awaitWithContext, type Context } from "../context/index.ts";
-import { diffRevisions, type Op, opAt } from "../delta/index.ts";
-import type { JsonValue } from "../json.ts";
-import { type FramedOwner, FramedSource } from "../state/internal.ts";
+import type { Context } from "../context/index.ts";
+import type { Op } from "../delta/index.ts";
+import type { FramedOwner } from "../state/internal.ts";
 import { DecodedRows } from "../store/decoded-rows.ts";
 import type { ReadSite } from "../store/open-query.ts";
-import { identity, type StoredRead } from "../store/read-plan.ts";
+import type { StoredRead } from "../store/read-plan.ts";
 import type { WindowChange } from "../store/window.ts";
-import { spliced, type WindowSplice } from "../store/window-rows.ts";
-import { type KeptEnd, ListRequests, readKeyOf, sameRead } from "./list-requests.ts";
+import { spliced } from "../store/window-rows.ts";
+import { type ListKeeping, ListLifecycle, type ListValue } from "./list-lifecycle.ts";
+import { spliceOps } from "./list-ops.ts";
+import { readKeyOf } from "./list-requests.ts";
 import { ListWindow } from "./list-window.ts";
 import type { NamedQueryHandle, NamedTarget } from "./named-query.ts";
 import type { Reading } from "./query-reader.ts";
-
-/** What `self.list` takes besides its name and sources. */
-export type ListOptions = {
-	/** The rows of a page: what the first page and each `more` load. A positive integer. */
-	readonly first: number;
-};
-
-/**
- * What an object keeps of a list across its attempts (a reload, a restart): nothing before its first value, else its
- * end (`undefined`: it showed the whole order) and what the end is a position of (`ReadKey`). It goes with the object.
- */
-export type ListMemory = { readonly kind: "none" } | ({ readonly kind: "kept" } & KeptEnd);
-
-/** A list's value: its rows, and whether rows may follow them. */
-type ListValue = { readonly rows: JsonValue[]; readonly moreAfter: boolean };
 
 /** What a list's value shows: a value made of the rows of `stored`, a run of `window`. */
 type Shown = { readonly window: ListWindow; readonly stored: readonly StoredRead[]; readonly value: ListValue };
@@ -41,34 +28,21 @@ type Shown = { readonly window: ListWindow; readonly stored: readonly StoredRead
  * the kept end when the target is the same read (query, order and arguments: a restart shows the rows through it,
  * exactly), else a first page; the list switches in one frame once it ran.
  */
-export class List extends FramedSource implements Reading {
+export class List extends ListLifecycle implements Reading<NamedTarget> {
 	readonly #site: ReadSite;
-	readonly #first: number;
 	/** The named query it reads, as its reader holds it: which query that is (`QueryIdentity`). */
 	readonly #handle: NamedQueryHandle;
-	/** What its object keeps of it; set each time it shows rows. */
-	readonly #kept: { memory: ListMemory };
 	readonly #rows = new DecodedRows();
 	/** What its value shows, while it has one from a window: a window run spliced from those rows changes it by ops. */
 	#shown: Shown | undefined;
 	/** The window its value is of, and the one that replaces it once it ran. */
 	#current: ListWindow | undefined;
 	#next: ListWindow | undefined;
-	/** Its `more` requests: what they were asked of, and what its windows took. */
-	readonly #requests = new ListRequests();
 
-	constructor(
-		site: ReadSite,
-		owner: FramedOwner,
-		handle: NamedQueryHandle,
-		first: number,
-		kept: { memory: ListMemory },
-	) {
-		super(site.batch, owner);
+	constructor(site: ReadSite, owner: FramedOwner, handle: NamedQueryHandle, kept: ListKeeping) {
+		super(site.batch, owner, kept);
 		this.#site = site;
 		this.#handle = handle;
-		this.#first = first;
-		this.#kept = kept;
 	}
 
 	/**
@@ -78,7 +52,8 @@ export class List extends FramedSource implements Reading {
 	 * the window ran, then switches in one frame. Resolves once its load settled.
 	 */
 	read(target: NamedTarget, context: Context): Promise<void> {
-		if (this.detached) return Promise.resolve();
+		if (this.ended) return Promise.resolve();
+		this.inGap = false;
 		this.#next?.close();
 		const owner = {
 			adopted: (change: WindowChange | undefined) => this.#adopted(window, change),
@@ -86,53 +61,27 @@ export class List extends FramedSource implements Reading {
 		};
 		// Which query it reads now: its provider is live (a target was built).
 		const read = readKeyOf(target, this.#handle.identity());
-		const window: ListWindow = new ListWindow(this.#site, target, read, this.#first, owner, context);
+		const window: ListWindow = new ListWindow(this.#site, target, read, this.pages, owner, context);
 		this.#next = window;
-		const asked = this.#requests.reading(read);
-		const memory = this.#kept.memory;
-		const restored = memory.kind === "kept" && sameRead(memory.read, read);
-		return window.open(restored ? { kind: "end", end: memory.end, asked } : { kind: "first", asked });
+		const asked = this.requests.reading(read);
+		const kept = this.keptFor(read);
+		return window.open(kept?.kind === "query" ? { kind: "end", end: kept.end, asked } : { kind: "first", asked });
 	}
 
 	/**
-	 * What it should read cannot be read (its arguments threw, its provider refused them): a failed member with its
-	 * last rows. Its windows close: neither the previous target's nor a pending one may publish or heal the failure;
-	 * the next `read` does. The `more` calls waiting reject; their requests stay for a window of the same read.
+	 * One `more`'s request, asked of the window it is called on, as it is called (two calls on A are A's, whatever the
+	 * list reads by the time a load runs); the window's loads run one at a time; resolves once the list shows its rows.
+	 * A list that failed with nothing to extend (no end, no window) rejects with its error at once and keeps no
+	 * request; a call waiting when the list fails, or asking of a failed list that has an end, rejects with the failure
+	 * while its request stays: the run that heals the list, or a window of the same read, takes it. A call asked while a
+	 * new window is pending is that window's (its first run takes it); one asked while the provider restarts is its
+	 * successor's.
 	 */
-	fail(error: unknown, context: Context): void {
-		if (this.detached) return;
-		this.#requests.failed(error);
-		this.#closeWindows();
-		this.batch.within(() => this.failWith(error), context);
-	}
-
-	/** Its attempt ended: no commit runs its window again, reads throw `error`, its watches end. */
-	detach(error: Error): void {
-		this.#closeWindows();
-		this.#requests.ended();
-		this.end(error);
-	}
-
-	/**
-	 * Asks for `first` rows more behind the end and resolves once the list shows them (or switched to another read, or
-	 * ended). The request is asked of the window it was called on, as it is called (two calls on A are A's, whatever
-	 * the list reads by the time a load runs); the window's loads run one at a time. A list that failed with nothing to
-	 * extend (no end, no window) rejects with its error at once and keeps no request; a call waiting when the list
-	 * fails, or asking of a failed list that has an end, rejects with the failure while its request stays: the run that
-	 * heals the list, or a window of the same read, takes it. A call asked while a new window is pending is that
-	 * window's (its first run takes it); one asked while the provider restarts is its successor's. The caller's wait
-	 * ends with `context`; the load goes on.
-	 */
-	more(context: Context): Promise<null> {
-		return awaitWithContext(this.#ask(), context);
-	}
-
-	/** One `more`'s request, asked of the window it is called on; resolves once the list shows its rows. */
-	async #ask(): Promise<null> {
+	protected async ask(): Promise<null> {
 		const window = this.#next ?? this.#current;
-		if (window?.retired === true) {
-			// Its provider retired: its closed query reads nothing; the successor's first window takes the request.
-			await this.#requests.askNext();
+		if (this.inGap || window?.retired === true) {
+			// What it reads retired: a closed query reads nothing; the successor's first window takes the request.
+			await this.requests.askNext();
 			return null;
 		}
 		if (this.#next === undefined && window?.moreAfter !== true) {
@@ -141,7 +90,7 @@ export class List extends FramedSource implements Reading {
 			if (failure !== undefined) throw failure.error;
 			return null;
 		}
-		const shown = this.#requests.ask();
+		const shown = this.requests.ask();
 		window!.more();
 		await shown;
 		return null;
@@ -151,7 +100,7 @@ export class List extends FramedSource implements Reading {
 	 * Closes its windows and lets go of what its value was made from (the rows it showed, their decoding): a closed
 	 * window and its provider's query are not kept by a failed or ended list, which keeps its last value alone.
 	 */
-	#closeWindows(): void {
+	protected closeWindows(): void {
 		this.#current?.close();
 		this.#next?.close();
 		this.#next = undefined;
@@ -166,7 +115,7 @@ export class List extends FramedSource implements Reading {
 	 * is left alone: the pending one reads again for itself.
 	 */
 	#rebound(window: ListWindow): void {
-		if (this.detached) return;
+		if (this.ended) return;
 		const pending = this.#next;
 		if (window === pending || (window === this.#current && pending === undefined)) {
 			// A failed run fails the list, as any read's failure does; nothing awaits the load.
@@ -182,7 +131,7 @@ export class List extends FramedSource implements Reading {
 	 * requests are served.
 	 */
 	#adopted(window: ListWindow, change: WindowChange | undefined): void {
-		if (this.detached) return;
+		if (this.ended) return;
 		if (window === this.#next) {
 			if (window.failure === undefined && !window.complete) return;
 			this.#current?.close();
@@ -218,7 +167,7 @@ export class List extends FramedSource implements Reading {
 		window.resumeLoads();
 		// One checkpoint, once the list shows the rows: the end the object keeps and the requests served by it.
 		this.#keep(window);
-		this.#requests.shown(window.took);
+		this.requests.shown(window.took);
 	}
 
 	/**
@@ -241,13 +190,13 @@ export class List extends FramedSource implements Reading {
 		const { splices } = change;
 		const inserted = this.#rows.spliced(splices, window.target, window.context);
 		const before = shown.value.rows;
-		const key = window.target.spec.query.table.key;
+		const keys = window.keys;
 		const ops: Op[] = [];
 		let shift = 0;
 		for (let at = 0; at < splices.length; at++) {
 			const splice = splices[at]!;
 			const put = inserted[at]!;
-			spliceOps(splice, before, put, key, splice.at + shift, ops);
+			spliceOps(splice, keys, before, put, splice.at + shift, ops);
 			shift += put.length - splice.removed.length;
 		}
 		if (moreAfter !== shown.value.moreAfter) ops.push(["s", ["moreAfter"], moreAfter]);
@@ -260,113 +209,12 @@ export class List extends FramedSource implements Reading {
 	 * it lets them read at their place).
 	 */
 	#failed(window: ListWindow, error: unknown): void {
-		this.#requests.failed(error);
+		this.requests.failed(error);
 		window.suspendLoads();
 	}
 
-	/** Keeps `window`'s end as what the object restores; a new memory only when it changed (most runs keep the end). */
+	/** Keeps `window`'s end as what the object restores (most runs keep the end: no new memory then). */
 	#keep(window: ListWindow): void {
-		const memory = this.#kept.memory;
-		if (memory.kind === "kept" && memory.end === window.end && sameRead(memory.read, window.read)) return;
-		this.#kept.memory = { kind: "kept", read: window.read, end: window.end };
+		this.keep(window.read, window.end);
 	}
-}
-
-/**
- * The ops of one splice of a list's rows at `index` of its value (`before`: the value's rows, `put`: the rows the splice
- * puts in, decoded). The rows that stay where they stand (`staying`) send their own diff at `["rows", i]`, none when
- * one decodes to the same row; the other rows taken out and put in (rows gone, new rows, rows that moved past the ones
- * that stay) are splices, the ones next to each other in one op.
- */
-function spliceOps(
-	splice: WindowSplice,
-	before: readonly JsonValue[],
-	put: JsonValue[],
-	key: readonly string[],
-	index: number,
-	ops: Op[],
-): void {
-	const removed = splice.removed.length;
-	if (removed === 0 || put.length === 0) {
-		// Only rows gone or only new rows (most splices): nothing stays.
-		ops.push(["p", ["rows"], index, removed, put]);
-		return;
-	}
-	if (removed === 1 && put.length === 1) {
-		// One row out and one in where it stood (an edit in place, most often): it stays when it is of the same key.
-		const { ids, inserted } = splice;
-		const id = ids === undefined ? identity(key, inserted[0]!) : ids[0];
-		if (identity(key, splice.removed[0]!) === id) stayOps(before[splice.at]!, put[0]!, index, ops);
-		else ops.push(["p", ["rows"], index, 1, put]);
-		return;
-	}
-	const stays = staying(splice, key);
-	let pending: { at: number; removed: number; rows: JsonValue[] } | undefined;
-	const flush = () => {
-		if (pending !== undefined) ops.push(["p", ["rows"], pending.at, pending.removed, pending.rows]);
-		pending = undefined;
-	};
-	let o = 0;
-	let i = 0;
-	let at = index;
-	while (o < removed || i < put.length) {
-		if (o < removed && stays[o] === GOES) {
-			pending ??= { at, removed: 0, rows: [] };
-			pending.removed++;
-			o++;
-		} else if (o === removed || stays[o] !== i) {
-			// Put in before the next row that stays: rows that stay keep their order, so this one does not stay.
-			pending ??= { at, removed: 0, rows: [] };
-			pending.rows.push(put[i]!);
-			i++;
-			at++;
-		} else {
-			flush();
-			stayOps(before[splice.at + o]!, put[i]!, at, ops);
-			o++;
-			i++;
-			at++;
-		}
-	}
-	flush();
-}
-
-/** The ops of a row that stays at `at`: its own diff, nothing when it decodes to the same row. */
-function stayOps(was: JsonValue, now: JsonValue, at: number, ops: Op[]): void {
-	if (was !== now) for (const op of diffRevisions(was, now)) ops.push(opAt(["rows", at], op));
-}
-
-/** A row taken out that does not stay (`staying`). */
-const GOES = -1;
-
-/**
- * Which rows a splice takes out stay where they stand: for each, the index of the row of its key the splice puts in, or
- * `GOES`. The most rows that keep their order relative to each other stay: the longest run of rows put in whose places
- * before rise (patience sorting, O(k log k) for the splice's k rows); a row that moved past them goes and comes back.
- */
-function staying({ removed, inserted, ids }: WindowSplice, key: readonly string[]): Int32Array {
-	const stays = new Int32Array(removed.length).fill(GOES);
-	const outAt = new Map<unknown, number>();
-	for (let o = 0; o < removed.length; o++) outAt.set(identity(key, removed[o]!), o);
-	// Per row put in: its key's place before (or `GOES`), and the row before it in the best run it ends.
-	const from = new Int32Array(inserted.length).fill(GOES);
-	const previous = new Int32Array(inserted.length).fill(GOES);
-	// `ends[n]`: the row put in that ends the best run of n + 1 rows found so far (the one whose place is lowest).
-	const ends: number[] = [];
-	for (let i = 0; i < inserted.length; i++) {
-		const place = outAt.get(ids === undefined ? identity(key, inserted[i]!) : ids[i]);
-		if (place === undefined) continue;
-		from[i] = place;
-		let low = 0;
-		let high = ends.length;
-		while (low < high) {
-			const middle = (low + high) >> 1;
-			if (from[ends[middle]!]! < place) low = middle + 1;
-			else high = middle;
-		}
-		if (low > 0) previous[i] = ends[low - 1]!;
-		ends[low] = i;
-	}
-	for (let i = ends.length === 0 ? GOES : ends[ends.length - 1]!; i !== GOES; i = previous[i]!) stays[from[i]!] = i;
-	return stays;
 }
